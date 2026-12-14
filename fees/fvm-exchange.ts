@@ -13,14 +13,22 @@ const ABIs: TABI = {
 const fetch = async ({ createBalances, getLogs, api }: FetchOptions) => {
   const dailyFees = createBalances()
   const lpTokens = await api.fetchList({ lengthAbi: ABIs.allPairsLength, itemAbi: ABIs.allPairs, target: FACTORY_ADDRESS });
+  const lpSet = new Set(lpTokens.map((a: string) => a.toLowerCase()));
 
-  (await getLogs({
-    targets: lpTokens,
+  const logs = await getLogs({
+    noTarget: true,
     eventAbi: "event GaugeFees (address indexed token, uint256 amount, address externalBribe)",
-  })).map((e: any) => dailyFees.add(e.token, e.amount))
+    entireLog: true,
+    parseLog: true,
+  })
+
+  logs.forEach((log: any) => {
+    if (!lpSet.has(log.address.toLowerCase())) return
+    dailyFees.add(log.args.token, log.args.amount)
+  })
 
   return {
-    dailyFees: dailyFees,
+    dailyFees,
     dailyRevenue: dailyFees,
     dailyHoldersRevenue: dailyFees,
   };
@@ -28,10 +36,11 @@ const fetch = async ({ createBalances, getLogs, api }: FetchOptions) => {
 
 const adapter: SimpleAdapter = {
   version: 2,
+  pullHourly: true,
   adapter: {
     [CHAIN.FANTOM]: {
       fetch,
-      start: 1688172646,
+      start: '2023-07-01',
     },
   },
 };

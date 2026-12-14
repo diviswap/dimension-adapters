@@ -1,110 +1,86 @@
-import { Adapter, ChainBlocks, FetchOptions, FetchResultFees } from "../adapters/types";
+import { Adapter, FetchOptions, } from "../adapters/types";
 import { CHAIN } from "../helpers/chains";
-import { Chain } from "@defillama/sdk/build/general";
 import { addTokensReceived } from '../helpers/token';
 
-type TFee = {
-  from: string;
+// Fee wallets
+const CONFIG: Record<string, string> = {
+  [CHAIN.AVAX]: '0xc45b55032cafeaff3b8057d52758d8f8211da54d',
+  [CHAIN.BSC]: '0xc45b55032cafeaff3b8057d52758d8f8211da54d',
+  [CHAIN.POLYGON]: '0xc45b55032cafeaff3b8057d52758d8f8211da54d',
+  [CHAIN.ARBITRUM]: '0xc45b55032cafeaff3b8057d52758d8f8211da54d',
+  [CHAIN.OPTIMISM]: '0xc45b55032cafeaff3b8057d52758d8f8211da54d',
+  [CHAIN.BASE]: '0xc45b55032cafeaff3b8057d52758d8f8211da54d',
+  // Discontinued chains commented out in place with reason:
+  // [CHAIN.FANTOM]: '0xc45b55032cafeaff3b8057d52758d8f8211da54d', // Discontinued support
+  // [CHAIN.ERA]: '0xC889e471d533BEA7fb4c58229F8a60E36a1e5068', // Discontinued support
+  // [CHAIN.LINEA]: '0x99A619736c0500d43C6207E05C66C3E43B330a66', // Discontinued support
+  // [CHAIN.MANTLE]: '0xc45b55032cafeaff3b8057d52758d8f8211da54d', // Discontinued support
+  // [CHAIN.SONIC]: '0xc45b55032cafeaff3b8057d52758d8f8211da54d', // Discontinued support
 }
 
-type TFeeDetail = {
-  [l: string | Chain]: TFee;
-}
-const fee_detail: TFeeDetail = {
-  [CHAIN.AVAX]: {
-    from: '0xc45b55032cafeaff3b8057d52758d8f8211da54d',
-  },
-  [CHAIN.BSC]: {
-    from: '0xc45b55032cafeaff3b8057d52758d8f8211da54d',
-  },
-  [CHAIN.FANTOM]: {
-    from: '0x0b5025d8d409a51615cb624b8ede132bb11a2550',
-  },
-  [CHAIN.POLYGON]: {
-    from: '0xc45b55032cafeaff3b8057d52758d8f8211da54d',
-  },
-  [CHAIN.ARBITRUM]: {
-    from: '0xc45b55032cafeaff3b8057d52758d8f8211da54d',
-  },
-  [CHAIN.OPTIMISM]: {
-    from: '0xc45b55032cafeaff3b8057d52758d8f8211da54d',
-  },
-  [CHAIN.ERA]: {
-    from: '0x01b50b57a3d3c1a54433813585e60713e75f3de9',
-  },
-  [CHAIN.LINEA]: {
-    from: '0xc45b55032cafeaff3b8057d52758d8f8211da54d',
-  },
-  [CHAIN.BASE]: {
-    from: '0xc45b55032cafeaff3b8057d52758d8f8211da54d',
-  },
-  [CHAIN.MANTLE]: {
-    from: '0xc45b55032cafeaff3b8057d52758d8f8211da54d',
-  },
-}
+const fetch = async (options: FetchOptions) => {
+  const { api, chain } = options;
+  const from = CONFIG[chain];
+  const [token, rebateManager, treasury, vaultManager] = await Promise.all([
+    api.call({ abi: 'address:quoteToken', target: from }),
+    api.call({ abi: 'address:rebateManager', target: from }),
+    api.call({ abi: 'address:treasury', target: from }),
+    api.call({ abi: 'address:vaultManager', target: from }),
+  ])
+  const valutManagerFees = await addTokensReceived({ fromAddressFilter: from, options, tokens: [token], targets: [vaultManager] })
+  const rebateManagerFees = await addTokensReceived({ fromAddressFilter: from, options, tokens: [token], targets: [rebateManager] })
+  const treasuryFees = await addTokensReceived({ fromAddressFilter: from, options, tokens: [token], targets: [treasury] })
 
-const fetch = (chain: Chain) => {
-  return async (timestamp: number, _: ChainBlocks, options: FetchOptions): Promise<FetchResultFees> => {
-    const { api } = options;
-    const { from, } = fee_detail[chain];
-    const token = await api.call({ abi: 'address:quoteToken', target: from })
-    const rebateManager = await api.call({ abi: 'address:rebateManager', target: from })
-    const treasury = await api.call({ abi: 'address:treasury', target: from })
-    const vaultManager = await api.call({ abi: 'address:vaultManager', target: from })
-    const dailyFees = await addTokensReceived({ fromAddressFilter: from, options, tokens: [token], targets: [vaultManager, rebateManager, treasury] })
-    const dailyRevenue = await addTokensReceived({ fromAddressFilter: from, options, tokens: [token], targets: [vaultManager, treasury] })
-    const dailyHoldersRevenue = await addTokensReceived({ fromAddressFilter: from, options, tokens: [token], targets: [vaultManager] })
-    return {
-      dailyFees,
-      dailyRevenue,
-      dailyHoldersRevenue,
-      timestamp
-    }
+  const dailyFees = valutManagerFees.clone()
+  const dailyRevenue = valutManagerFees.clone()
+  const dailyHoldersRevenue = valutManagerFees.clone()
+  const dailyProtocolRevenue = treasuryFees.clone()
+  dailyFees.addBalances(rebateManagerFees)
+  dailyFees.addBalances(treasuryFees)
+  dailyRevenue.addBalances(treasuryFees)
+
+  return {
+    dailyFees,
+    dailyRevenue,
+    dailyProtocolRevenue,
+    dailyHoldersRevenue,
   }
 }
 
 const adapter: Adapter = {
+  version: 2,
+  pullHourly: true,
   adapter: {
     [CHAIN.AVAX]: {
-      fetch: fetch(CHAIN.AVAX),
-      start: 1673222400,
+      fetch,
+      start: '2023-01-09',
     },
     [CHAIN.BSC]: {
-      fetch: fetch(CHAIN.BSC),
-      start: 1673222400,
-    },
-    [CHAIN.FANTOM]: {
-      fetch: fetch(CHAIN.FANTOM),
-      start: 1673222400,
+      fetch,
+      start: '2023-01-09',
     },
     [CHAIN.POLYGON]: {
-      fetch: fetch(CHAIN.POLYGON),
-      start: 1673222400,
+      fetch,
+      start: '2023-01-09',
     },
     [CHAIN.ARBITRUM]: {
-      fetch: fetch(CHAIN.ARBITRUM),
-      start: 1673222400,
+      fetch,
+      start: '2023-01-09',
     },
     [CHAIN.OPTIMISM]: {
-      fetch: fetch(CHAIN.OPTIMISM),
-      start: 1673222400,
-    },
-    [CHAIN.ERA]: {
-      fetch: fetch(CHAIN.ERA),
-      start: 1673222400,
-    },
-    [CHAIN.LINEA]: {
-      fetch: fetch(CHAIN.LINEA),
-      start: 1673222400,
+      fetch,
+      start: '2023-01-09',
     },
     [CHAIN.BASE]: {
-      fetch: fetch(CHAIN.BASE),
-      start: 1673222400,
+      fetch,
+      start: '2023-01-09',
     },
-    [CHAIN.MANTLE]: {
-      fetch: fetch(CHAIN.MANTLE),
-      start: 1673222400,
-    }
+    // Discontinued chains commented out in place with reason:
+    // [CHAIN.FANTOM]: { fetch, start: '2023-01-09' }, // Discontinued support
+    // [CHAIN.ERA]: { fetch, start: '2023-05-18' }, // Discontinued support
+    // [CHAIN.LINEA]: { fetch, start: '2023-08-23' }, // Discontinued support
+    // [CHAIN.MANTLE]: { fetch, start: '2023-10-06' }, // Discontinued support
+    // [CHAIN.SONIC]: { fetch, start: '2024-12-25' }, // Discontinued support
   }
 }
 

@@ -1,47 +1,152 @@
-import fetchURL from "../../utils/fetchURL"
-import { Chain } from "@defillama/sdk/build/general";
-import { SimpleAdapter } from "../../adapters/types";
+import ADDRESSES from '../../helpers/coreAssets.json'
 import { CHAIN } from "../../helpers/chains";
-import customBackfill from "../../helpers/customBackfill";
-import { getUniqStartOfTodayTimestamp } from "../../helpers/getUniSubgraphVolume";
+import { Dependencies, FetchOptions } from "../../adapters/types";
+import { queryDuneSql } from "../../helpers/dune";
 
+const JUP6_EVENTS_START = '2025-09-01'; //aggregator_swaps coverage incomplete from here
 
-const historicalVolumeEndpoint = "https://cache.jup.ag/stats/day"
+// JUP6 emits one anchor event per pool hop, as a self-CPI with the anchor event prefix
+// e445a52e51cb9a1d. SwapEvent (40c6cde8260871e2) carries one hop:
+//   amm(32) input_mint(32) input_amount(u64) output_mint(32) output_amount(u64)
+// SwapsEvent (982f4eebc0606e6a) carries a u32 count, then that many hops of
+//   input_mint(32) input_amount(u64) output_mint(32) output_amount(u64) [amm(32)]
+// Reading the router's own events covers every AMM Jupiter routes through, unlike
+// dex_solana.trades, which only has rows for AMMs Dune decodes.
+const JUP6 = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4';
 
-interface IVolumeall {
-  groupTimestamp: string;
-  amount: string;
-}
+// Mints whose minute price is trusted to value a hop, preferred over the other side.
+const MAJOR_MINTS = [
+  ADDRESSES.solana.USDC, // USDC
+  ADDRESSES.solana.USDT, // USDT
+  ADDRESSES.solana.SOL, // wSOL
+];
 
-const fetch = async (timestamp: number) => {
-  const dayTimestamp = getUniqStartOfTodayTimestamp(new Date(timestamp * 1000))
-  const historicalVolume: IVolumeall[] = (await fetchURL(historicalVolumeEndpoint))?.volumeInUSD;
-  const totalVolume = historicalVolume
-    .filter(volItem => (new Date(volItem.groupTimestamp).getTime() / 1000) <= dayTimestamp)
-    .reduce((acc, { amount }) => acc + Number(amount), 0)
+const eventsQuery = (options: FetchOptions) => `
+  WITH raw AS (
+    SELECT tx_id, block_time, outer_instruction_index AS oi, inner_instruction_index AS ii, data
+    FROM solana.instruction_calls
+    WHERE TIME_RANGE
+      AND tx_success
+      AND is_inner
+      AND executing_account_prefix = 'JU'
+      AND executing_account = '${JUP6}'
+      AND bytearray_substring(data, 1, 8) = from_hex('e445a52e51cb9a1d')
+      AND bytearray_substring(data, 9, 8) IN (from_hex('40c6cde8260871e2'), from_hex('982f4eebc0606e6a'))
+  ),
+  swaps_batch AS (
+    SELECT *, (length(data) - 20) / cnt AS sz
+    FROM (
+      SELECT *, CAST(bytearray_to_bigint(bytearray_reverse(bytearray_substring(data, 17, 4))) AS integer) AS cnt
+      FROM raw
+      WHERE bytearray_substring(data, 9, 8) = from_hex('982f4eebc0606e6a')
+    )
+    WHERE cnt > 0
+  ),
+  hops AS (
+    SELECT tx_id, block_time, oi, ii, 0 AS k,
+      to_base58(bytearray_substring(data, 49, 32)) AS imint,
+      CAST(bytearray_to_uint256(bytearray_reverse(bytearray_substring(data, 81, 8))) AS double) AS iamt,
+      to_base58(bytearray_substring(data, 89, 32)) AS omint,
+      CAST(bytearray_to_uint256(bytearray_reverse(bytearray_substring(data, 121, 8))) AS double) AS oamt
+    FROM raw
+    WHERE bytearray_substring(data, 9, 8) = from_hex('40c6cde8260871e2') AND length(data) = 128
+    UNION ALL
+    SELECT tx_id, block_time, oi, ii, k,
+      to_base58(bytearray_substring(data, 21 + k * sz, 32)),
+      CAST(bytearray_to_uint256(bytearray_reverse(bytearray_substring(data, 53 + k * sz, 8))) AS double),
+      to_base58(bytearray_substring(data, 61 + k * sz, 32)),
+      CAST(bytearray_to_uint256(bytearray_reverse(bytearray_substring(data, 93 + k * sz, 8))) AS double)
+    FROM swaps_batch
+    CROSS JOIN UNNEST(sequence(0, cnt - 1)) AS u(k)
+    WHERE length(data) - 20 = cnt * sz AND sz IN (80, 112)
+  ),
+  -- Each transaction is valued once, on the input mint of its first hop. Summing every hop
+  -- that sells that mint counts split routes in full and skips the intermediate hops, so
+  -- the swap is valued at the amount the user put in. A Solana transaction is signed by
+  -- its trader, so one per transaction is one per (tx, trader); two JUP6 swaps by the
+  -- same trader in one transaction merge into one, per dexs/AGENTS.md.
+  entry AS (
+    SELECT tx_id, min_by(imint, CAST(oi AS bigint) * 1000000 + ii * 1000 + k) AS entry_mint
+    FROM hops
+    GROUP BY 1
+  ),
+  -- Buying and selling the same pool (same vault pair) in one transaction only moves the pool's spread, not user volume
+  same_pool_round_trips AS (
+    SELECT DISTINCT tx_id
+    FROM dex_solana.trades
+    WHERE TIME_RANGE
+      AND trade_source = '${JUP6}'
+      AND token_sold_vault IS NOT NULL AND token_bought_vault IS NOT NULL
+    GROUP BY tx_id, least(token_sold_vault, token_bought_vault), greatest(token_sold_vault, token_bought_vault)
+    HAVING count(DISTINCT token_sold_mint_address) > 1
+  ),
+  entry_hops AS (
+    SELECT DISTINCT h.*
+    FROM hops h
+    JOIN entry e ON e.tx_id = h.tx_id AND e.entry_mint = h.imint
+    WHERE h.tx_id NOT IN (SELECT tx_id FROM same_pool_round_trips)
+  ),
+  px AS (
+    SELECT contract_address_varchar AS mint, timestamp AS ts, price, decimals
+    FROM prices.minute
+    WHERE blockchain = 'solana'
+      AND timestamp >= from_unixtime(${options.startTimestamp})
+      AND timestamp < from_unixtime(${options.endTimestamp})
+      AND contract_address_varchar IN (SELECT imint FROM entry_hops UNION SELECT omint FROM entry_hops)
+  )
+  SELECT SUM(
+    CASE
+      WHEN h.omint IN (${MAJOR_MINTS.map(m => `'${m}'`).join(', ')}) AND h.imint NOT IN (${MAJOR_MINTS.map(m => `'${m}'`).join(', ')})
+        THEN coalesce(h.oamt / power(10, po.decimals) * po.price, h.iamt / power(10, pi.decimals) * pi.price)
+      ELSE coalesce(h.iamt / power(10, pi.decimals) * pi.price, h.oamt / power(10, po.decimals) * po.price)
+    END
+  ) AS volume_24,
+    (SELECT count(*) FROM raw) AS events,
+    (SELECT count(*) FROM raw WHERE bytearray_substring(data, 9, 8) = from_hex('40c6cde8260871e2') AND length(data) <> 128)
+      + (SELECT count(*) FROM swaps_batch WHERE length(data) - 20 <> cnt * sz OR sz NOT IN (80, 112)) AS unparsed_events
+  FROM entry_hops h
+  LEFT JOIN px pi ON pi.mint = h.imint AND pi.ts = date_trunc('minute', h.block_time)
+  LEFT JOIN px po ON po.mint = h.omint AND po.ts = date_trunc('minute', h.block_time)
+`;
 
-  const dailyVolume = historicalVolume
-    .find(dayItem => (new Date(dayItem.groupTimestamp).getTime() / 1000) === dayTimestamp)?.amount
+const legacyQuery = (options: FetchOptions) => `
+  SELECT sum(COALESCE(input_usd, output_usd)) as volume_24
+  FROM jupiter_solana.aggregator_swaps
+  WHERE block_time >= from_unixtime(${options.startTimestamp}) AND block_time < from_unixtime(${options.endTimestamp})
+`;
 
+const fetch = async (options: FetchOptions) => {
+  const useEvents = options.dateString >= JUP6_EVENTS_START;
+  if (useEvents) {
+    const now = Date.now();
+    const tenHoursAgo = now - 10 * 60 * 60 * 1000;
+    if (options.toTimestamp * 1000 > tenHoursAgo) {
+      throw new Error("End timestamp is less than 10 hours ago, skipping due to dune indexing delay");
+    }
+  }
+  const sql = useEvents ? eventsQuery(options) : legacyQuery(options);
+  const data = await queryDuneSql(options, sql);
+
+  const chainData = data[0];
+  if (!chainData || chainData.volume_24 == null) throw new Error(`Dune query failed: ${JSON.stringify(data)}`);
+  // A JUP6 event layout change would drop events silently and under-count, so fail instead.
+  if (useEvents && chainData.unparsed_events > 0.001 * chainData.events)
+    throw new Error(`JUP6 events not parsed: ${chainData.unparsed_events} of ${chainData.events}`);
   return {
-    totalVolume: `${totalVolume}`,
-    dailyVolume: dailyVolume ? `${dailyVolume}` : undefined,
-    timestamp: dayTimestamp,
+    dailyVolume: chainData.volume_24
   };
 };
 
-const getStartTimestamp = async () => {
-  const historicalVolume: IVolumeall[] = (await fetchURL(historicalVolumeEndpoint))?.volumeInUSD;
-  return (new Date(historicalVolume[historicalVolume.length - 1].groupTimestamp).getTime() / 1000);
-}
-const adapter: SimpleAdapter = {
-  adapter: {
-    [CHAIN.SOLANA]: {
-      fetch: fetch,
-      start: getStartTimestamp,
-      customBackfill: customBackfill(CHAIN.BSC as Chain, () => fetch)
-    }
+const adapter: any = {
+  version: 1,
+  dependencies: [Dependencies.DUNE],
+  fetch,
+  start: '2023-04-16',
+  methodology: {
+    Volume:
+      "Volume of swaps routed through the Jupiter v6 aggregator program on Solana, each transaction counted once at the amount the user put in, with split routes counted in full and intermediate hops left out. From 2025-09 read from the program's own swap events, leaving out transactions that buy a token from a pool and sell it straight back to the same pool; earlier dates use jupiter_solana.aggregator_swaps, whose coverage is incomplete from that point.",
   },
+  chains: [CHAIN.SOLANA],
 };
 
 export default adapter;

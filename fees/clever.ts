@@ -1,49 +1,61 @@
 import * as sdk from "@defillama/sdk";
-import { Adapter } from "../adapters/types";
-import { ETHEREUM } from "../helpers/chains";
+import { FetchOptions, Adapter } from "../adapters/types";
+import { CHAIN } from "../helpers/chains";
 import { request } from "graphql-request";
-import type { ChainEndpoints, FetchOptions } from "../adapters/types";
-import { Chain } from "@defillama/sdk/build/general";
 
-const endpoints = {
-  [ETHEREUM]:
+const endpoints: Record<string, string> = {
+  [CHAIN.ETHEREUM]:
     sdk.graph.modifyEndpoint('CCaEZU1PJyNaFmEjpyc4AXUiANB6M6DGDCJuWa48JWTo'),
 };
 
-const graph = (graphUrls: ChainEndpoints) => {
-  return (chain: Chain) => {
-    return async ({ createBalances, startOfDay }: FetchOptions) => {
-      const dailyRevenue = createBalances();
-      const dateId = Math.floor(startOfDay);
+const fetch = async ({ createBalances, startOfDay, toTimestamp, chain }: FetchOptions) => {
+  const dailyFees = createBalances();
+  const dailyRevenue = createBalances();
+  const dateId = Math.floor(startOfDay);
 
-      const graphQuery = `{ dailyRevenueSnapshot(id: ${dateId}) { cvxRevenue fraxRevenue } }`;
+  const graphQuery = `{ dailyRevenueSnapshot(id: ${dateId}) { cvxRevenue fraxRevenue } _meta { block { timestamp } } }`;
 
-      const { dailyRevenueSnapshot: snapshot } = await request(
-        graphUrls[chain],
-        graphQuery
-      );
-      if (!snapshot) throw new Error("No data found");
+  const { dailyRevenueSnapshot: snapshot, _meta } = await request(
+    endpoints[chain],
+    graphQuery
+  );
+  if (!snapshot) {
+    // the subgraph only writes a snapshot on days with a harvest; once it has indexed past the
+    // end of the day, a missing snapshot means no harvest that day, not missing data
+    const indexedTo = Number(_meta?.block?.timestamp ?? 0);
+    if (indexedTo < Math.min(dateId + 86400, toTimestamp)) throw new Error(`No data found: subgraph indexed only to ${indexedTo}`);
+    return { dailyFees, dailyRevenue };
+  }
 
-      dailyRevenue.addCGToken("convex-finance", snapshot.cvxRevenue * 1e18);
-      dailyRevenue.addCGToken("frax", snapshot.fraxRevenue * 1e18);
+  const cvxAmount = Number(snapshot.cvxRevenue);
+  const fraxAmount = Number(snapshot.fraxRevenue);
 
-      const usd = await dailyRevenue.getUSDValue();
-      const revenue = (usd / 1e18).toFixed(0);
-      const dailyFees = ((usd * 2) / 1e18).toFixed(0);
+  dailyFees.addCGToken("convex-finance", cvxAmount * 2, "CVX harvest fees");
+  dailyFees.addCGToken("frax", fraxAmount * 2, "FRAX harvest fees");
 
-      return { dailyFees, dailyRevenue: revenue };
-    };
-  };
+  dailyRevenue.addCGToken("convex-finance", cvxAmount, "CVX protocol revenue");
+  dailyRevenue.addCGToken("frax", fraxAmount, "FRAX protocol revenue");
+
+  return { dailyFees, dailyRevenue };
+};
+
+const breakdownMethodology = {
+  Fees: {
+    "CVX harvest fees": "Total fees collected from CVX token harvests, representing the full fee amount before the protocol revenue split.",
+    "FRAX harvest fees": "Total fees collected from FRAX token harvests, representing the full fee amount before the protocol revenue split.",
+  },
+  Revenue: {
+    "CVX protocol revenue": "Protocol share (50%) of CVX harvest fees retained by CLever as revenue.",
+    "FRAX protocol revenue": "Protocol share (50%) of FRAX harvest fees retained by CLever as revenue.",
+  },
 };
 
 const adapter: Adapter = {
-  version: 2,
-  adapter: {
-    [ETHEREUM]: {
-      fetch: graph(endpoints)(ETHEREUM),
-      start: 1681908702,
-    },
-  },
+  version: 1, // subgraph returns whole days
+  fetch,
+  chains: [CHAIN.ETHEREUM],
+  start: '2023-04-19',
+  breakdownMethodology,
 };
 
 export default adapter;

@@ -1,96 +1,166 @@
-import { Adapter, FetchOptions } from "../../adapters/types"
+import { Interface, zeroPadValue } from "ethers"
+import ADDRESSES from "../../helpers/coreAssets.json"
+import { FetchOptions, SimpleAdapter } from "../../adapters/types"
 import { CHAIN } from "../../helpers/chains"
-import { ethers } from "ethers"
-import { queryIndexer } from "../../helpers/indexer";
+import { METRIC } from "../../helpers/metrics";
 
-const topic0_ex = "0xf2f66294df6fae7ac681cbe2f6d91c6904485929679dce263e8f6539b7d5c559";
-
-import abi from "./abi.json";
-
-const unpackTypePriceCollection = (packedValue: any): any => {
-  packedValue /= BigInt(2) ** BigInt(160);
-
-  let price = packedValue % BigInt(2) ** BigInt(88);
-  packedValue /= BigInt(2) ** BigInt(88);
-
-
-  return price;
-};
-
-
-const fetch: any = async (options: FetchOptions) => {
-  const contract_interface = new ethers.Interface(abi);
-
-  const dailyFees = options.createBalances();
-
-  const logs = await queryIndexer(`
-      SELECT
-        '0x' || encode(data, 'hex') AS data,
-        '0x' || encode(contract_address, 'hex') AS contract_address,
-        '0x' || encode(transaction_hash, 'hex') AS tx_hash,
-        '0x' || encode(topic_0, 'hex') AS topic0
-      FROM
-        ethereum.event_logs
-      WHERE
-        block_number > 13733671
-        AND topic_0 in (
-          '\\xf2f66294df6fae7ac681cbe2f6d91c6904485929679dce263e8f6539b7d5c559',
-          '\\x1d5e12b51dee5e4d34434576c3fb99714a85f57b0fd546ada4b0bddd736d12b2',
-          '\\x0fcf17fac114131b10f37b183c6a60f905911e52802caeeb3e6ea210398b81ab',
-          '\\x7dc5c0699ac8dd5250cbe368a2fc3b4a2daadb120ad07f6cccea29f83482686e'
-        )
-        and contract_address = '\\xb2ecfe4e4d61f8790bbb9de2d1259b9e2410cea5'
-        AND block_time BETWEEN llama_replace_date_range;
-        `, options);
-
-  logs.filter((e: any) => e.topic0.toLowerCase() === topic0_ex.toLowerCase()).map((log: any) => {
-    const parsedLog = contract_interface.parseLog({
-      data: log.data,
-      topics: [log.topic0]
-    });
-    const rate = Number(parsedLog!.args.fees.takerFee.rate || 0) / 1e4;
-    const price = Number(parsedLog!.args.price);
-    return dailyFees.addGasToken(rate * price);
-  })
-
-
-  const unpackFee = (packedValue: any) => {
-
-    let recipient = packedValue % BigInt(2) ** BigInt(160);
-    packedValue /= BigInt(2) ** BigInt(160);
-
-    let rate = packedValue;
-
-    return [rate, recipient.toString(16)];
-  };
-  logs.filter((e: any) => e.topic0.toLowerCase() !== topic0_ex.toLowerCase()).map((log: any) => {
-    const parsedLog = contract_interface.parseLog({
-      data: log.data,
-      topics: [log.topic0]
-    });
-    const takerFeeRecipientRate = parsedLog!.args?.takerFeeRecipientRate;
-    const makerFeeRecipientRate = parsedLog!.args?.makerFeeRecipientRate;
-    const collectionPriceSide = parsedLog!.args?.collectionPriceSide;
-    if (takerFeeRecipientRate === undefined && makerFeeRecipientRate === undefined) return 0;
-    const price = unpackTypePriceCollection(BigInt(collectionPriceSide));
-    const [rate,] =
-      takerFeeRecipientRate !== undefined
-        ? unpackFee(BigInt(takerFeeRecipientRate))
-        : unpackFee(BigInt(makerFeeRecipientRate));
-    const _rate = rate.toString() / 1e4;
-    const _price = price.toString() * 1
-    dailyFees.addGasToken(_rate * _price);
-  })
-  return { dailyFees }
+const BLUR_V1 = "0x000000000000Ad05Ccc4F10045630fb830B95127" // Blur v1, BlurExchange proxy (https://etherscan.io/address/0x000000000000Ad05Ccc4F10045630fb830B95127)
+const BLUR_V2 = "0xb2ecfe4e4d61f8790bbb9de2d1259b9e2410cea5" // Blur v2, BlurExchangeV2 proxy (https://etherscan.io/address/0xb2ecfe4e4d61f8790bbb9de2d1259b9e2410cea5)
+const BLUR_POOL = "0x0000000000a39bb272e79075ade125fd351887ac" //  ETH deposited 1:1 into Blur (https://etherscan.io/address/0x0000000000a39bb272e79075ade125fd351887ac)
+const BLUR_SEAPORT_ZONE = "0x0000000000d80cfcb8dfcd8b2c4fd9c813482938" // Zone set on Blur listings placed through Seaport (https://etherscan.io/address/0x0000000000d80cfcb8dfcd8b2c4fd9c813482938)
+const SEAPORT = { // Seaport deployments (https://github.com/ProjectOpenSea/seaport#deployments)
+  "v1.1": "0x00000000006c3852cbEf3e08E8dF289169EdE581",
+  "v1.4": "0x00000000000001ad428e4906aE43D8F9852d0dD6",
+  "v1.5": "0x00000000000000adc04c56bf30ac9d3c0aaf14dc",
+  "v1.6": "0x0000000000000068F116a894984e2DB1123eB395",
 }
 
-const adapter: Adapter = {
-  adapter: {
-    [CHAIN.ETHEREUM]: {
-      fetch,
-      start: 1688256000
-    }
+const LABEL_CREATOR_FEES_TO_CREATORS = 'Creator Fees To Creators'
+const LABEL_PROTOCOL_FEES_TO_BLUR = 'Protocol Fees To Blur'
+
+const abis = {
+  "OrdersMatched": "event OrdersMatched(address indexed maker, address indexed taker, (address trader, uint8 side, address matchingPolicy, address collection, uint256 tokenId, uint256 amount, address paymentToken, uint256 price, uint256 listingTime, uint256 expirationTime, (uint16 rate, address recipient)[] fees, uint256 salt, bytes extraParams) sell, bytes32 sellHash, (address trader, uint8 side, address matchingPolicy, address collection, uint256 tokenId, uint256 amount, address paymentToken, uint256 price, uint256 listingTime, uint256 expirationTime, (uint16 rate, address recipient)[] fees, uint256 salt, bytes extraParams) buy, bytes32 buyHash)",
+  "OrderFulfilled": "event OrderFulfilled(bytes32 orderHash, address indexed offerer, address indexed zone, address recipient, (uint8 itemType, address token, uint256 identifier, uint256 amount)[] offer, (uint8 itemType, address token, uint256 identifier, uint256 amount, address recipient)[] consideration)",
+  "Execution": "event Execution((address trader, uint256 id, uint256 amount, address collection, uint8 assetType) transfer, bytes32 orderHash, uint256 listingIndex, uint256 price, (address recipient, uint16 rate) makerFee, ((address recipient, uint16 rate) protocolFee, (address recipient, uint16 rate) takerFee) fees, uint8 orderType)",
+  "Execution721MakerFeePacked": "event Execution721MakerFeePacked(bytes32 orderHash, uint256 tokenIdListingIndexTrader, uint256 collectionPriceSide, uint256 makerFeeRecipientRate)",
+  "Execution721TakerFeePacked": "event Execution721TakerFeePacked(bytes32 orderHash, uint256 tokenIdListingIndexTrader, uint256 collectionPriceSide, uint256 takerFeeRecipientRate)",
+}
+
+const unpackPrice = (packedValue: any): bigint => {
+  return (BigInt(packedValue) >> 160n) & ((1n << 88n) - 1n)
+}
+
+const unpackFeeRate = (packedValue: any): bigint => {
+  return BigInt(packedValue) >> 160n;
+}
+
+const feeAmount = (price: any, rate: any): bigint => {
+  return BigInt(price) * BigInt(rate) / 10000n
+}
+
+const ETH_LIKE_TOKENS = new Set([ADDRESSES.null, ADDRESSES.ethereum.WETH, BLUR_POOL].map(a => a.toLowerCase()))
+const toAsset = (token: string) => ETH_LIKE_TOKENS.has(token.toLowerCase()) ? ADDRESSES.null : token
+
+type CreateBalances = FetchOptions["createBalances"]
+
+// Fees collected by Blur V1; Blur V1 did not charge protocol fees.
+// Note:
+// - v1 was upgraded to 0x983e96c26782a8db500a6fb8ab47a52e1b44862d at block 16643555 (https://etherscan.io/tx/0xd31c7e6c4568eaaeb1d17af3fbb8f038a6cf838eb0b5f65018e0d9bbae9514a0)
+// - before that block, `buy.fees` were not charged
+// - after that block, `buy.fees` were charged, totalling ~1 wei over 183 trades (Dune)
+// - hence this function only reads `sell.fees` for simplicity.
+const getBlurV1Fees = (createBalances: CreateBalances, logs: any[]) => {
+  const creatorFees = createBalances()
+  logs.forEach((log: any) => {
+    log.sell.fees.forEach((fee: any) => creatorFees.add(toAsset(log.sell.paymentToken), feeAmount(log.buy.price, fee.rate)))
+  })
+  return { creatorFees }
+}
+
+// Fees collected on Blur listings filled by Seaport
+const getBlurSeaportFees = (createBalances: CreateBalances, logs: any[]) => {
+  const isFungible = (item: any) => Number(item.itemType) < 2 // NATIVE or ERC20
+  const creatorFees = createBalances()
+  logs.forEach((log: any) => {
+    if (log.zone.toLowerCase() !== BLUR_SEAPORT_ZONE) return
+    const recipients = log.consideration.filter(isFungible) // exclude NFTs (ERC721 and ERC1155)
+    if (!recipients.length) return
+    const biggestValue = recipients.reduce((a: any, b: any) => a.amount > b.amount ? a : b)
+    const isOfferFill = log.offer.length > 0 && log.offer.every((i: any) => Number(i.itemType) === 1) && log.consideration.some((i: any) => !isFungible(i))
+    recipients.forEach((item: any) => {
+      const isSellerProceeds = !isOfferFill && item.recipient === biggestValue.recipient // this is sent to the NFT owner, doesn't include fees
+      const isFulfillerProceeds = item.recipient.toLowerCase() === log.recipient.toLowerCase() // the fulfiller's own proceeds, e.g. a private sale matched as an offer
+      if (isSellerProceeds || isFulfillerProceeds) return
+      // NOTE: Seaport allows fulfillers to append extra payments (e.g. tips), but none ever were on Blur-zone fills
+      // through to 2026-11 (all 61,560 fills were checked on Dune at the time this code was written). Hence, they are not handled.
+      creatorFees.add(toAsset(item.token), item.amount)
+    })
+  })
+  return { creatorFees }
+}
+
+// Fees collected by Blur V2
+const getBlurV2Fees = (createBalances: CreateBalances, executionLogs: any[], makerFeePackedLogs: any[], takerFeePackedLogs: any[]) => {
+  const creatorFees = createBalances()
+  const protocolFees = createBalances()
+  executionLogs.forEach((log: any) => {
+    creatorFees.add(ADDRESSES.null, feeAmount(log.price, log.makerFee.rate) + feeAmount(log.price, log.fees.takerFee.rate))
+    protocolFees.add(ADDRESSES.null, feeAmount(log.price, log.fees.protocolFee.rate))
+  })
+  makerFeePackedLogs.forEach((log: any) => {
+    creatorFees.add(ADDRESSES.null, feeAmount(unpackPrice(log.collectionPriceSide), unpackFeeRate(log.makerFeeRecipientRate)))
+  })
+  takerFeePackedLogs.forEach((log: any) => {
+    creatorFees.add(ADDRESSES.null, feeAmount(unpackPrice(log.collectionPriceSide), unpackFeeRate(log.takerFeeRecipientRate)))
+  })
+  return { creatorFees, protocolFees }
+}
+
+const fetch = async (options: FetchOptions) => {
+  const { getLogs, createBalances } = options
+
+  const [v1Logs, seaportLogs, executionLogs, execution721MakerFeePackedLogs, execution721TakerFeePackedLogs] = await Promise.all([
+    getLogs({ target: BLUR_V1, eventAbi: abis.OrdersMatched }), // v1Logs
+    getLogs({ targets: Object.values(SEAPORT), eventAbi: abis.OrderFulfilled, topics: [new Interface([abis.OrderFulfilled]).getEvent("OrderFulfilled")!.topicHash, null, zeroPadValue(BLUR_SEAPORT_ZONE, 32)] }), // seaportLogs: [OrderFulfilled, any offerer, Blur zone]
+    getLogs({ target: BLUR_V2, eventAbi: abis.Execution }), // executionLogs
+    getLogs({ target: BLUR_V2, eventAbi: abis.Execution721MakerFeePacked }), // execution721MakerFeePackedLogs
+    getLogs({ target: BLUR_V2, eventAbi: abis.Execution721TakerFeePacked }), // execution721TakerFeePackedLogs
+  ])
+
+  const v1Fees = getBlurV1Fees(createBalances, v1Logs)
+  const seaportFees = getBlurSeaportFees(createBalances, seaportLogs)
+  const v2Fees = getBlurV2Fees(createBalances, executionLogs, execution721MakerFeePackedLogs, execution721TakerFeePackedLogs)
+
+  const creatorFees = createBalances()
+  creatorFees.addBalances(v1Fees.creatorFees)
+  creatorFees.addBalances(seaportFees.creatorFees)
+  creatorFees.addBalances(v2Fees.creatorFees)
+
+  const protocolFees = createBalances()
+  protocolFees.addBalances(v2Fees.protocolFees)
+
+  const dailyFees = createBalances()
+  dailyFees.addBalances(creatorFees, METRIC.CREATOR_FEES)
+  dailyFees.addBalances(protocolFees, METRIC.PROTOCOL_FEES)
+
+  return {
+    dailyFees,
+    dailyRevenue: protocolFees.clone(1, LABEL_PROTOCOL_FEES_TO_BLUR),
+    dailyProtocolRevenue: protocolFees.clone(1, LABEL_PROTOCOL_FEES_TO_BLUR),
+    dailySupplySideRevenue: creatorFees.clone(1, LABEL_CREATOR_FEES_TO_CREATORS),
+  }
+}
+
+const methodology = {
+  Fees: "Creator royalties paid on NFT trades on Blur (Blur v1, Blur v2, and Blur orders filled through Seaport), plus protocol fees charged by Blur.",
+  Revenue: "Protocol fees charged by Blur on NFT trades, kept by Blur.",
+  ProtocolRevenue: "Protocol fees charged by Blur on NFT trades, kept by Blur.",
+  SupplySideRevenue: "Creator royalties paid on NFT trades on Blur, which go to the collections' creators.",
+}
+
+const breakdownMethodology = {
+  Fees: {
+    [METRIC.CREATOR_FEES]: methodology.SupplySideRevenue,
+    [METRIC.PROTOCOL_FEES]: methodology.Revenue,
   },
-  version: 2
+  Revenue: {
+    [LABEL_PROTOCOL_FEES_TO_BLUR]: methodology.Revenue,
+  },
+  ProtocolRevenue: {
+    [LABEL_PROTOCOL_FEES_TO_BLUR]: methodology.ProtocolRevenue,
+  },
+  SupplySideRevenue: {
+    [LABEL_CREATOR_FEES_TO_CREATORS]: methodology.SupplySideRevenue,
+  },
+}
+
+const adapter: SimpleAdapter = {
+  version: 2,
+  pullHourly: true,
+  chains: [CHAIN.ETHEREUM],
+  fetch,
+  start: '2022-10-19',
+  methodology,
+  breakdownMethodology
 }
 export default adapter

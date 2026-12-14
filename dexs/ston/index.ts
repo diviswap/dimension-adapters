@@ -19,10 +19,11 @@ const fetch = async (options: FetchOptions) => {
 
 const adapter: any = {
   version: 2,
+  pullHourly: true,
   adapter: {
     [CHAIN.TON]: {
       fetch,
-      start: 1668801600,
+      start: '2022-11-18',
     },
   },
 };

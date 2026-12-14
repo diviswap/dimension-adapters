@@ -1,21 +1,21 @@
-import { Chain } from "@defillama/sdk/build/general";
 import { request, gql } from "graphql-request";
-import { BaseAdapter, FetchOptions, FetchResultGeneric, IJSON, SimpleAdapter } from "../../adapters/types";
-import { DEFAULT_DAILY_FEES_FACTORY, DEFAULT_DAILY_FEES_FIELD, DEFAULT_TOTAL_FEES_FACTORY, DEFAULT_TOTAL_FEES_FIELD } from "../getUniSubgraphFees";
+import { FetchOptions, FetchResultGeneric, IJSON, } from "../../adapters/types";
+import { DEFAULT_TOTAL_FEES_FACTORY, DEFAULT_TOTAL_FEES_FIELD } from "../getUniSubgraphVolume";
 import BigNumber from "bignumber.js";
-import { getUniqStartOfTodayTimestamp, getUniswapDateId, handle200Errors } from "./utils";
-import { getStartTimestamp } from "../getStartTimestamp";
+import * as sdk from '@defillama/sdk'
 
 const DEFAULT_TOTAL_VOLUME_FACTORY = "uniswapFactories";
 const DEFAULT_TOTAL_VOLUME_FIELD = "totalVolumeUSD";
 
 const DEFAULT_DAILY_VOLUME_FACTORY = "uniswapDayData";
 const DEFAULT_DAILY_VOLUME_FIELD = "dailyVolumeUSD";
-const DEFAULT_DAILY_DATE_FIELD = "date";
-const DEFAULT_DAILY_PAIR_FACTORY = "pairDayDatas";
 
-const DEFAULT_ID_TYPE = 'ID!'
 const DEFAULT_BLOCK_TYPE = 'Int'
+
+interface IGetChainVolumeFilterParams {
+  name: string,
+  type: string
+}
 
 interface IGetChainVolumeParams {
   graphUrls: {
@@ -28,6 +28,7 @@ interface IGetChainVolumeParams {
     factory?: string,
     field?: string,
     blockGraphType?: string
+    filterParams?: IGetChainVolumeFilterParams[],
   },
   dailyVolume?: {
     factory?: string,
@@ -58,18 +59,7 @@ interface IGetChainVolumeParams {
   blacklistTokens?: IJSON<string[]>
 }
 
-type pair = {
-  token0: {
-    symbol: string
-    id: string
-  }
-  token1: {
-    symbol: string
-    id: string
-  }
-} & IJSON<string>
-
-function getGraphDimensions({
+function getGraphDimensions2({
   graphUrls,
   graphRequestHeaders,
   totalVolume = {
@@ -77,238 +67,95 @@ function getGraphDimensions({
     field: DEFAULT_TOTAL_VOLUME_FIELD,
     blockGraphType: DEFAULT_BLOCK_TYPE
   },
-  dailyVolume = {
-    factory: DEFAULT_DAILY_VOLUME_FACTORY,
-    field: DEFAULT_DAILY_VOLUME_FIELD,
-    dateField: DEFAULT_DAILY_DATE_FIELD,
-    pairs: DEFAULT_DAILY_PAIR_FACTORY,
-    idGraphType: DEFAULT_ID_TYPE
-  },
   totalFees = {
     factory: DEFAULT_TOTAL_FEES_FACTORY,
     field: DEFAULT_TOTAL_FEES_FIELD,
   },
-  dailyFees = {
-    factory: DEFAULT_DAILY_FEES_FACTORY,
-    field: DEFAULT_DAILY_FEES_FIELD,
-  },
   getCustomBlock,
   feesPercent,
-  blacklistTokens = {}
 }: IGetChainVolumeParams) {
-  // DAILY VOLUME
-  // Graph fields
-  const graphFieldsDailyVolume = {
-    factory: dailyVolume.factory ?? DEFAULT_DAILY_VOLUME_FACTORY,
-    field: dailyVolume.field ?? DEFAULT_DAILY_VOLUME_FIELD,
-    dateField: dailyVolume.dateField ?? DEFAULT_DAILY_DATE_FIELD, // For alternative query
-    pairs: dailyVolume.pairs ?? DEFAULT_DAILY_PAIR_FACTORY,
-    idGraphType: dailyVolume.idGraphType ?? DEFAULT_ID_TYPE
-  }
-  // Queries
-  const dailyVolumeQuery = gql`
-  query daily_volume ($id: ${graphFieldsDailyVolume.idGraphType}) {
-      ${graphFieldsDailyVolume.factory} (id: $id) {
-        ${graphFieldsDailyVolume.field}
-      }
-  }`;
-  const alternativeDailyQuery = gql`
-  query daily_volume_alternative ($timestamp: Int) {
-    ${graphFieldsDailyVolume.factory}s (where: {${graphFieldsDailyVolume.dateField}: $timestamp}) {
-      ${graphFieldsDailyVolume.dateField}
-      ${graphFieldsDailyVolume.field}
-    }
-  }`;
-
-  // TOTAL VOLUME
-  // Graph fields
   const graphFieldsTotalVolume = {
     factory: totalVolume.factory ?? DEFAULT_TOTAL_VOLUME_FACTORY,
     field: totalVolume.field ?? DEFAULT_TOTAL_VOLUME_FIELD,
     blockGraphType: totalVolume.blockGraphType ?? DEFAULT_BLOCK_TYPE
   }
-  // Queries
   const totalVolumeQuery = gql`
-  query total_volume ($block: ${graphFieldsTotalVolume.blockGraphType}) {
-    ${graphFieldsTotalVolume.factory}(block: { number: $block }) {
+  query total_volume ($startBlock: ${graphFieldsTotalVolume.blockGraphType}, $endBlock: ${graphFieldsTotalVolume.blockGraphType}) {
+    start: ${graphFieldsTotalVolume.factory}(block: { number: $startBlock }) {
+      ${graphFieldsTotalVolume.field}
+    }
+    end: ${graphFieldsTotalVolume.factory}(block: { number: $endBlock }) {
       ${graphFieldsTotalVolume.field}
     }
   }`;
 
-  // DAILY FEES
-  // Graph fields
-  const graphFieldsDailyFees = {
-    factory: dailyFees.factory ?? DEFAULT_DAILY_FEES_FACTORY,
-    field: dailyFees.field ?? DEFAULT_DAILY_FEES_FIELD
-  }
-  // Query
-  const dailyFeesQuery = gql`
-  query daily_fees ($id: ID!) {
-    ${graphFieldsDailyFees.factory}(id: $id) {
-      ${graphFieldsDailyFees.field}
-    }
-  }`;
-
-  // TOTAL FEES
-  // Graph fields
   const graphFieldsTotalFees = {
     factory: totalFees.factory ?? DEFAULT_TOTAL_FEES_FACTORY,
     field: totalFees.field ?? DEFAULT_TOTAL_FEES_FIELD
   }
-  // Query
   const totalFeesQuery = gql`
-  query total_fees {
-    ${graphFieldsTotalFees.factory} {
+  query total_fees ($startBlock: ${graphFieldsTotalVolume.blockGraphType}, $endBlock: ${graphFieldsTotalVolume.blockGraphType}) {
+    start: ${graphFieldsTotalFees.factory}(block: { number: $startBlock }) {
+      ${graphFieldsTotalFees.field}
+    }
+    end: ${graphFieldsTotalFees.factory}(block: { number: $endBlock }) {
       ${graphFieldsTotalFees.field}
     }
   }`;
+  const sumField = (factories: any[] | undefined, field: string) => factories?.reduce((total: number, factory: any) => total + Number(factory[field]), 0)
+  return async (options: FetchOptions) => {
+    const { chain, endTimestamp, startTimestamp, getEndBlock, getStartBlock } = options;
 
-  return (chain: Chain) => {
+    const endBlock = await (getCustomBlock ? getCustomBlock(endTimestamp) : getEndBlock());
+    const startBlock = await (getCustomBlock ? getCustomBlock(startTimestamp) :getStartBlock());
+    let endpoint = graphUrls[chain]
+    endpoint = sdk.graph.modifyEndpoint(endpoint)
 
-    const dailyVolumePairsQuery = blacklistTokens[chain] ? gql`
-    query daily_volume_byPair ($timestamp_gt: Int, $timestamp_lte: Int) {
-      pairDayDatas(where:{${graphFieldsDailyVolume.dateField}_gt: $timestamp_gt, ${graphFieldsDailyVolume.dateField}_lte: $timestamp_lte, ${graphFieldsDailyVolume.field}_not: 0}, orderBy: ${graphFieldsDailyVolume.field}, orderDirection: desc, first: 1000){
-        date
-        token0{
-          symbol
-          id
-        }
-        token1{
-          symbol
-          id
-        }
-        ${graphFieldsDailyVolume.field}
-      }
+
+    const graphResTotalVolume = await request(endpoint, totalVolumeQuery, { startBlock, endBlock }, graphRequestHeaders?.[chain]);
+    const totalVolume = sumField(graphResTotalVolume?.end, graphFieldsTotalVolume.field)
+    const prevTotalVolume = sumField(graphResTotalVolume?.start, graphFieldsTotalVolume.field)
+    if (totalVolume === undefined || prevTotalVolume === undefined)
+      throw new Error(`The subgraph returned an incomplete cumulative volume snapshot on ${chain}`)
+    const dailyVolume = totalVolume - prevTotalVolume
+
+    const canDeriveFeesFromVolume = feesPercent?.type === 'volume' && typeof feesPercent.Fees === 'number'
+    let dailyFees: number | undefined
+    try {
+      const graphResTotalFees = await request(endpoint, totalFeesQuery, { startBlock, endBlock }, graphRequestHeaders?.[chain])
+      const totalFees = sumField(graphResTotalFees?.end, graphFieldsTotalFees.field)
+      const prevTotalFees = sumField(graphResTotalFees?.start, graphFieldsTotalFees.field)
+
+      if (totalFees === undefined || prevTotalFees === undefined)
+        throw new Error('The subgraph returned an incomplete cumulative fee snapshot')
+
+      dailyFees = totalFees - prevTotalFees
+    } catch (error) {
+      const message = wrapGraphError(error as Error).message
+      if (!canDeriveFeesFromVolume)
+        throw new Error(`Unable to get total fees on ${chain} from graph: ${message}`)
+
+      console.error(`Unable to get total fees on ${chain} from graph; deriving fees from volume instead: ${message}`)
     }
-    `
-      : undefined;
-    return async (options: FetchOptions) => {
-      const { endTimestamp, getEndBlock } = options;
-      // ts-node --transpile-only cli/testAdapter.ts protocols uniswap
-      const customBlockFunc = getCustomBlock ? getCustomBlock : getEndBlock;
-      const block =
-        (await customBlockFunc(endTimestamp).catch((e: any) =>
-          console.log(wrapGraphError(e).message),
-        )) ?? undefined;
-      // Get params
-      const id = String(getUniswapDateId(new Date(endTimestamp * 1000)));
-      // Execute queries
-      // DAILY VOLUME
-      let graphResDailyVolume;
-      let dailyVolume: any;
-      if (dailyVolumePairsQuery) {
-        console.info("Calculating volume excluding blacklisted tokens...");
-        graphResDailyVolume = await request(
-          graphUrls[chain],
-          dailyVolumePairsQuery,
-          {
-            timestamp_gt: endTimestamp - 3600 * 24,
-            timestamp_lte: endTimestamp,
-          },
-          graphRequestHeaders?.[chain],
-        )
-          .catch(handle200Errors)
-          .catch((e) =>
-            console.error(
-              `GraphFetchError: Failed to get daily volume on ${chain} with graph ${
-                graphUrls[chain]
-              }: ${wrapGraphError(e).message}`,
-            ),
-          );
-        dailyVolume = graphResDailyVolume?.[
-          graphFieldsDailyVolume.pairs
-        ]?.reduce((acc: number | undefined, current: pair) => {
-          if (
-            blacklistTokens[chain].includes(current.token0.id) ||
-            blacklistTokens[chain].includes(current.token1.id)
-          )
-            return acc;
-          if (current?.[graphFieldsDailyVolume.field]) {
-            if (acc) return acc += +current?.[graphFieldsDailyVolume.field]
-            return +current?.[graphFieldsDailyVolume.field]
-          }
-          return acc
-        }, undefined as number | undefined)
-      } else {
-        graphResDailyVolume = await request(graphUrls[chain], dailyVolumeQuery, { id }, graphRequestHeaders?.[chain]).catch(handle200Errors).catch(e => console.error(`GraphFetchError: Failed to get daily volume on ${chain} with graph ${graphUrls[chain]}: ${wrapGraphError(e).message}`))
-        dailyVolume = graphResDailyVolume?.[graphFieldsDailyVolume.factory]?.[graphFieldsDailyVolume.field]
-        if (!graphResDailyVolume || !dailyVolume) {
-          console.info("Attempting with alternative query...")
-          graphResDailyVolume = await request(graphUrls[chain], alternativeDailyQuery, { timestamp: getUniqStartOfTodayTimestamp(new Date(endTimestamp * 1000)) }, graphRequestHeaders?.[chain]).catch(handle200Errors).catch(e => console.error(`Failed to get alternative daily volume on ${chain} with graph ${graphUrls[chain]}: ${wrapGraphError(e).message}`))
-          const factory = graphFieldsDailyVolume.factory.toLowerCase().charAt(graphFieldsDailyVolume.factory.length - 1) === 's' ? graphFieldsDailyVolume.factory : `${graphFieldsDailyVolume.factory}s`
-          dailyVolume = graphResDailyVolume?.[factory].reduce((p: any, c: any) => p + Number(c[graphFieldsDailyVolume.field]), 0);
-        }
-      }
 
-      // TOTAL VOLUME
-      const graphResTotalVolume = await request(graphUrls[chain], totalVolumeQuery, { block }, graphRequestHeaders?.[chain]).catch(handle200Errors).catch(e => console.error(`GraphFetchError: Failed to get total volume on ${chain} with graph ${graphUrls[chain]}: ${wrapGraphError(e).message}`));
-      const totalVolume = graphResTotalVolume?.[graphFieldsTotalVolume.factory]?.reduce((total: number, factory: any) => total + Number(factory[graphFieldsTotalVolume.field]), 0)?.toString()
-
-      // DAILY FEES
-      const graphResDailyFees = await request(graphUrls[chain], dailyFeesQuery, { id }, graphRequestHeaders?.[chain]).catch(_e => {
-        if (dailyVolume === undefined || feesPercent?.Fees === undefined)
-          console.error(`Unable to get daily fees on ${chain} from graph.`)
-      });
-      const dailyFees = graphResDailyFees?.[graphFieldsDailyFees.factory]?.[graphFieldsDailyFees.field]
-
-      // TOTAL FEES
-      const graphResTotalFees = await request(graphUrls[chain], totalFeesQuery, { id }, graphRequestHeaders?.[chain]).catch(_e => {
-        if (totalVolume === undefined || feesPercent?.Fees === undefined)
-          console.error(`Unable to get total fees on ${chain} from graph.`)
-      });
-      const totalFees = graphResTotalFees?.[graphFieldsTotalFees.factory]?.reduce((total: number, factory: any) => total + Number(factory[graphFieldsTotalFees.field]), 0)
-
-      const response: FetchResultGeneric = {
-        timestamp: endTimestamp,
-        block,
-        totalVolume,
-        dailyVolume,
-        dailyFees,
-        totalFees
-      };
-
-      if (feesPercent) {
-        const feeBase = feesPercent.type
-        const dailyBase = feeBase === 'volume' ? dailyVolume : dailyFees
-        const totalBase = feeBase === 'volume' ? totalVolume : totalFees
-        Object.entries(feesPercent).forEach(([feeType, feePercentType]) => {
-          if (typeof feePercentType !== "number") return
-          if (dailyBase !== undefined && response[`daily${feeType}`] === undefined)
-            response[`daily${feeType}`] = new BigNumber(dailyBase).multipliedBy(feePercentType / 100).toString()
-          if (totalBase && response[`total${feeType}`] === undefined)
-            response[`total${feeType}`] = new BigNumber(totalBase).multipliedBy(feePercentType / 100).toString()
-        })
-      }
-      return response
+    // ts-node --transpile-only cli/testAdapter.ts protocols uniswap
+    let response: FetchResultGeneric = {
+      dailyVolume,
+      dailyFees,
     };
+
+    if (feesPercent) {
+      const feeBase = feesPercent.type
+      const dailyBase = feeBase === 'volume' ? dailyVolume : dailyFees
+      Object.entries(feesPercent).forEach(([feeType, feePercentType]) => {
+        if (typeof feePercentType !== "number") return
+        if (dailyBase !== undefined && response[`daily${feeType}`] === undefined)
+          response[`daily${feeType}`] = new BigNumber(dailyBase).multipliedBy(feePercentType / 100).toString()
+      })
+    }
+    return response
   };
-}
-
-function univ2DimensionAdapter(params: IGetChainVolumeParams, meta: BaseAdapter[string]['meta']) {
-  const graphs = getGraphDimensions(params);
-
-  const adapter: SimpleAdapter = {
-    adapter: Object.keys(params.graphUrls).reduce((acc, chain) => {
-      return {
-        ...acc,
-        [chain]: {
-          fetch: graphs(chain as Chain),
-          start: getStartTimestamp({
-            endpoints: params.graphUrls,
-            chain,
-            volumeField: params.dailyVolume?.field,
-            dailyDataField: params.dailyVolume?.factory + "s",
-            dateField: params.dailyVolume?.dateField,
-          }),
-          meta,
-        },
-      };
-    }, {} as BaseAdapter),
-    version: 2
-  };
-
-  return adapter;
-}
+};
 
 function wrapGraphError(e: Error) {
   const message = (e as any).response?.errors?.[0]?.message ?? e.message;
@@ -321,8 +168,7 @@ function wrapGraphError(e: Error) {
 
 export {
   wrapGraphError,
-  getGraphDimensions,
-  univ2DimensionAdapter,
+  getGraphDimensions2,
   DEFAULT_TOTAL_VOLUME_FACTORY,
   DEFAULT_TOTAL_VOLUME_FIELD,
   DEFAULT_DAILY_VOLUME_FACTORY,

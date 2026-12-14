@@ -1,67 +1,63 @@
-import { Adapter, ChainBlocks, FetchOptions, FetchResult, ProtocolType } from "../adapters/types";
-import { IDate } from "../helpers/bitqueryFees";
+import * as sdk from "@defillama/sdk";
+import { SimpleAdapter, FetchOptions, ProtocolType } from "../adapters/types";
 import { CHAIN } from "../helpers/chains";
-import { getTimestampAtStartOfDayUTC, getTimestampAtStartOfNextDayUTC } from "../utils/date";
-import { httpPost } from "../utils/fetchURL";
-import { getEnv } from "../helpers/env";
+import { blockfrost } from "../helpers/cardano";
+import { METRIC } from "../helpers/metrics";
 
+const PAGE_SIZE = 100 // Blockfrost max `count`
+const SHELLEY_EPOCH = 208 // Shelley hard fork, 2020-07-29: first epoch with a treasury and on-chain protocol parameters
 
-interface ITxAda {
-  date: IDate;
-  feeValue: number;
-}
+async function getBlockFees(from: number, to: number): Promise<{ fees: bigint, epoch: number }> {
+  const anchor = await sdk.chains.cardano.getBlockAtTimestamp({ timestamp: from })
+  let fees = 0n
 
-const adapterQuery = async (form: string, till: string, network: string): Promise<ITxAda[]> => {
-  const queryTemplate = `query ($network: CardanoNetwork!, $dateFormat: String!, $from: ISO8601DateTime, $till: ISO8601DateTime) {
-    cardano(network: $network) {
-      transactions(options: {asc: "date.date"}, date: {since: $from, till: $till}) {
-        date: date {
-          date(format: $dateFormat)
-        }
-        feeValue
-      }
+  for (let page = 1; ; page++) {
+    const blocks = await blockfrost(`/blocks/${anchor.hash}/next?count=${PAGE_SIZE}&page=${page}`)
+    for (const block of blocks) {
+      if (block.time > to) return { fees, epoch: anchor.epoch }
+      fees += BigInt(block.fees ?? 0) // null on blocks without transactions
     }
-  }`
-
-  const value = { limit: 1000, offset: 0, network: network, from: form, till: till, dateFormat: "%Y-%m-%d" };
-  const body = JSON.stringify({
-    query: queryTemplate,
-    variables: value
-  });
-
-  const headers =  {"X-API-KEY": getEnv('BIT_QUERY_API_KEY'), "Content-Type": "application/json"};
-  const result: ITxAda[] = (await httpPost("https://graphql.bitquery.io", body, { headers: headers }))?.data.cardano.transactions;
-
-  return result;
+    if (blocks.length < PAGE_SIZE) throw new Error(`Cardano blocks indexed only up to ${blocks[blocks.length - 1]?.time}, window ends at ${to}`)
+  }
 }
-const startTime = 1577836800;
-const fetch = async (timestamp: number , _: ChainBlocks, { createBalances }: FetchOptions): Promise<FetchResult> => {
-  const dailyFees = createBalances()
-  const dayTimestamp = getTimestampAtStartOfDayUTC(timestamp);
-  const startTimestamp = getTimestampAtStartOfDayUTC(startTime);
-  const tillTimestamp = getTimestampAtStartOfNextDayUTC(timestamp);
-  const form = new Date(startTimestamp * 1000).toISOString().split('T')[0];
-  const till = new Date((tillTimestamp - 1) * 1000).toISOString();
-  const result: ITxAda[] = await adapterQuery(form, till, "cardano");
-  const totalFees = result.filter((a: ITxAda) => new Date(a.date.date).getTime() <= new Date(till).getTime()).reduce((a: number, b: ITxAda)=> a + b.feeValue, 0);
-  const _dailyFees = result.find((a: ITxAda) => (getTimestampAtStartOfDayUTC(new Date(a.date.date).getTime()) /1000) === getTimestampAtStartOfDayUTC(new Date(dayTimestamp).getTime()))?.feeValue
-  dailyFees.addCGToken('cardano', _dailyFees)
+
+const fetch = async (options: FetchOptions) => {
+  const dailyFees = options.createBalances()
+  const dailyRevenue = options.createBalances()
+
+  const { fees, epoch } = await getBlockFees(options.fromTimestamp, options.toTimestamp)
+  dailyFees.addCGToken('cardano', Number(fees) / 1e6, METRIC.TRANSACTION_GAS_FEES)
+
+  if (epoch >= SHELLEY_EPOCH) {
+    const { tau } = await blockfrost(`/epochs/${epoch}/parameters`)
+    dailyRevenue.addCGToken('cardano', Number(fees) * tau / 1e6, 'Transaction Fees To Treasury')
+  }
+
   return {
-    timestamp,
     dailyFees,
-    // totalFees,
+    dailyRevenue,
   };
 };
 
-const adapter: Adapter = {
-  version: 1,
-  adapter: {
-    [CHAIN.CARDANO]: {
-        fetch: fetch,
-        start: 1577836800,
+const adapter: SimpleAdapter = {
+  version: 2,
+  pullHourly: true,
+  chains: [CHAIN.CARDANO],
+  fetch,
+  start: '2017-09-24',
+  protocolType: ProtocolType.CHAIN,
+  methodology: {
+    Fees: 'Transaction fees paid by users on Cardano.',
+    Revenue: 'Share of transaction fees sent to the Cardano treasury (the tau protocol parameter, 20% since the Shelley hard fork in July 2020; no treasury existed before).',
+  },
+  breakdownMethodology: {
+    Fees: {
+      [METRIC.TRANSACTION_GAS_FEES]: 'Fees paid by users for transactions included in blocks.',
+    },
+    Revenue: {
+      'Transaction Fees To Treasury': 'The tau share (20%) of transaction fees sent to the Cardano treasury at each epoch boundary.',
     },
   },
-  protocolType: ProtocolType.CHAIN
 }
 
 export default adapter;

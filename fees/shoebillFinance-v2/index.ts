@@ -24,16 +24,22 @@ const fetch: any = async (options: FetchOptions) => {
 
 const adapter: Adapter = {
   version: 2,
+  methodology: {
+    Fees: "Total interest paid by borrowers",
+    Revenue: "Protocol's share of interest treasury",
+    ProtocolRevenue: "Protocol's share of interest into treasury",
+    HoldersRevenue: "Share of interest into protocol governance token holders.",
+    SupplySideRevenue: "Interest paid to lenders in liquidity pools"
+  },
   adapter: {
     [CHAIN.MANTA]: {
       fetch,
-      start: 1703980800,
-      runAtCurrTime: true,
+      start: '2023-12-31',
+      deadFrom: '2026-05-05',
     },
     [CHAIN.WEMIX]: {
       fetch,
-      start: 1703980800,
-      runAtCurrTime: true,
+      start: '2023-12-31',
     }
   },
 };

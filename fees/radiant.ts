@@ -1,98 +1,86 @@
-import { Adapter, FetchResultFees } from "../adapters/types";
+import { Adapter, FetchOptions, } from "../adapters/types";
 import { CHAIN } from "../helpers/chains";
-import { getTimestampAtStartOfDayUTC, getTimestampAtStartOfNextDayUTC } from "../utils/date";
-import * as sdk from "@defillama/sdk";
-import { getBlock } from "../helpers/getBlock";
-import { Chain } from "@defillama/sdk/build/general";
+import { Chain } from "../adapters/types";
 
-const topic0NewTransferAdded = '0xc5e1cdb94ac0a9f4f65e1a23fd59354025cffdf472eb03020ac4ba0e92d9969f';
 
 type TAddress = {
   [l: string | Chain]: string;
 }
 
-const address: TAddress  = {
+// Radiant MiddleFeeDistribution (proxy) on each chain. It collects the protocol's
+// platform fees, transfers `operationExpenseRatio` of them to the operationExpenses
+// treasury (protocol revenue), then forwards the remainder to MultiFeeDistribution
+// for dLP lockers and emits NewTransferAdded with that remaining (post-cut) amount.
+const address: TAddress = {
   [CHAIN.ARBITRUM]: '0xE10997B8d5C6e8b660451f61accF4BBA00bc901f',
   [CHAIN.BSC]: '0xcebdff400A23E5Ad1CDeB11AfdD0087d5E9dFed8',
   [CHAIN.ETHEREUM]: '0x28E395a54a64284DBA39652921Cd99924f4e3797',
   [CHAIN.BASE]: '0xC49b4D1e6CbbF4cAEf542f297449696d8B47E411'
 }
 
-interface ITx {
-  data: string;
-  transactionHash: string;
-  topics: string[];
+const PLATFORM_FEES = 'Borrow Interest Platform Fees'
+const TO_TREASURY = 'Borrow Interest Platform Fees To Operation Expenses'
+const TO_LOCKERS = 'Borrow Interest Platform Fees To dLP Lockers'
+
+// RATIO_DIVISOR on the MiddleFeeDistribution proxy, 10000 on every chain
+const RATIO_DIVISOR = 10000
+
+const fetch = async (options: FetchOptions) => {
+  const target = address[options.chain]
+  const logs = await options.getLogs({ target, eventAbi: 'event NewTransferAdded (address indexed asset, uint256 lpUsdValue)' })
+  // governance-set (0-20% until May 2025, 40% since); changed 11 times across all chains, so read once per window
+  const opexShare = Number(await options.api.call({ target, abi: 'uint256:operationExpenseRatio' })) / RATIO_DIVISOR
+
+  // lpUsdValue is emitted after the operation expenses cut, so it is the lockers' share
+  const lockerUsd = logs.reduce((sum, log) => sum + Number(log.lpUsdValue) / 1e18, 0)
+  const treasuryUsd = lockerUsd * opexShare / (1 - opexShare)
+
+  const dailyFees = options.createBalances()
+  const dailyRevenue = options.createBalances()
+  const dailyProtocolRevenue = options.createBalances()
+  const dailyHoldersRevenue = options.createBalances()
+  dailyFees.addUSDValue(lockerUsd + treasuryUsd, PLATFORM_FEES)
+  dailyRevenue.addUSDValue(treasuryUsd, TO_TREASURY)
+  dailyRevenue.addUSDValue(lockerUsd, TO_LOCKERS)
+  dailyProtocolRevenue.addUSDValue(treasuryUsd, TO_TREASURY)
+  dailyHoldersRevenue.addUSDValue(lockerUsd, TO_LOCKERS)
+
+  return { dailyFees, dailyRevenue, dailyProtocolRevenue, dailyHoldersRevenue }
 }
 
-interface IData {
-  contract_address: string;
-  amount: number;
+const methodology = {
+  Fees: "Platform fees collected by Radiant (reserve-factor cut of borrow interest) and routed through MiddleFeeDistribution.",
+  Revenue: "All platform fees are kept by the protocol (split between the operationExpenses treasury and dLP lockers).",
+  ProtocolRevenue: "Share of platform fees sent to the Radiant operationExpenses treasury: 40% on every chain since May 2025, 0-20% before, set by Radiant governance.",
+  HoldersRevenue: "Platform fees left after the operationExpenses share, forwarded to MultiFeeDistribution and distributed to dLP lockers: 60% since May 2025, 80-100% before.",
 }
 
-
-const fetch = (chain: Chain) => {
-  return async (timestamp: number): Promise<FetchResultFees> => {
-    const todaysTimestamp = getTimestampAtStartOfDayUTC(timestamp)
-    const yesterdaysTimestamp = getTimestampAtStartOfNextDayUTC(timestamp)
-
-    const fromBlock = (await getBlock(todaysTimestamp, chain, {}));
-    const toBlock = (await getBlock(yesterdaysTimestamp, chain, {}));
-    const logs: ITx[] = (await sdk.getEventLogs({
-      target: address[chain],
-      fromBlock: fromBlock,
-      toBlock: toBlock,
-      topics: [topic0NewTransferAdded],
-      chain: chain
-    })).map((e: any) => { return { data: e.data.replace('0x', ''), transactionHash: e.transactionHash, topics: e.topics } as ITx});
-    const raw_data_logs: IData[] = logs.map((tx: ITx) => {
-      const amount = Number('0x'+tx.data);
-      const address = tx.topics[1];
-      const contract_address = '0x' + address.slice(26, address.length);
-      return {
-        amount,
-        contract_address,
-        tx: tx.transactionHash
-      };
-    })
-    const feesAmuntsUSD: any[] = raw_data_logs.map((d: any) => {
-      return {amount: d.amount / 10 ** 18, tx: d.tx, a: d.contract_address} // debug
-    });
-    const dailyFee = feesAmuntsUSD.reduce((a: number, b: any) => a+b.amount, 0);
-    const supplySideRev = dailyFee * 0.25;
-    const dailyHoldersRevenue = dailyFee * .60;
-    const protocolRev = dailyFee * .15;
-
-    return {
-      dailyFees: dailyFee.toString(),
-      dailySupplySideRevenue: supplySideRev.toString(),
-      dailyHoldersRevenue: dailyHoldersRevenue.toString(),
-      dailyProtocolRevenue: protocolRev.toString(),
-      dailyRevenue: (protocolRev + dailyHoldersRevenue).toString(),
-      timestamp
-    }
-  }
+const breakdownMethodology = {
+  Fees: {
+    [PLATFORM_FEES]: "The fee Radiant charges on the interest its borrowers pay, before it is split. Interest kept by lenders is not part of this.",
+  },
+  Revenue: {
+    [TO_TREASURY]: "The part of Radiant's fee on borrow interest that pays operation expenses: 40% since May 2025, 0-20% before.",
+    [TO_LOCKERS]: "The part of Radiant's fee on borrow interest that is paid to dLP lockers: 60% since May 2025, 80-100% before.",
+  },
+  ProtocolRevenue: {
+    [TO_TREASURY]: "Radiant's fee on borrow interest that goes to the operation expenses treasury: 40% since May 2025, 0-20% before.",
+  },
+  HoldersRevenue: {
+    [TO_LOCKERS]: "Radiant's fee on borrow interest that is distributed to dLP lockers: 60% since May 2025, 80-100% before.",
+  },
 }
 
 const adapter: Adapter = {
+  fetch, methodology, breakdownMethodology,
+  version: 2,
+  pullHourly: true,
   adapter: {
-    [CHAIN.ARBITRUM]: {
-      fetch: fetch(CHAIN.ARBITRUM),
-      start: 1679097600,
-    },
-    [CHAIN.BSC]: {
-      fetch: fetch(CHAIN.BSC),
-      start: 1679788800,
-    },
-    [CHAIN.ETHEREUM]: {
-      fetch: fetch(CHAIN.ETHEREUM),
-      start: 1698796800,
-    },
-    [CHAIN.BASE]: {
-      fetch: fetch(CHAIN.BASE),
-      start: 1719592253,
-    },
+    [CHAIN.ARBITRUM]: { start: '2023-03-18', },
+    [CHAIN.BSC]: { start: '2023-03-26', },
+    [CHAIN.ETHEREUM]: { start: '2023-11-01', },
+    [CHAIN.BASE]: { start: '2024-06-28', },
   }
 }
-
 
 export default adapter;

@@ -2,14 +2,14 @@ import ADDRESSES from '../../helpers/coreAssets.json'
 import * as sdk from "@defillama/sdk";
 import { Adapter, FetchOptions } from "../../adapters/types";
 import { CHAIN } from "../../helpers/chains";
-import { Chain } from "@defillama/sdk/build/general";
+import { Chain } from "../../adapters/types";
 
 const BORROW_CONTRACT_ADDRESS = [
   "0x2f6E14273514bc53deC831028CB91cB1D7b78237", // USDC
   "0x2D18cE2adC5B7c4d8558b62D49A0137A6B87049b", // USDT
   "0x7519eC4d295Ca490EaC618a80B3cc42c258F6000", // WETH
   "0xEC52881A8AEbFEB5576c08FBD1e4203f51B36524", // TIA
-  "0x95CeF13441Be50d20cA4558CC0a27B601aC544E5", // MANTA
+  ADDRESSES.manta.MANTA, // MANTA
 ];
 
 const PYTH_CONFIG = {
@@ -31,34 +31,26 @@ const PYTH_CONFIG = {
   },
   MANTA: {
     contractAddress: "0x3683Ee89f1928B69962D20c08315bb7059C21dD9",
-    address: '0x95CeF13441Be50d20cA4558CC0a27B601aC544E5',
+    address: ADDRESSES.manta.MANTA,
   },
 };
 type PYTH_CONFIG_TYPE = typeof PYTH_CONFIG;
 type PYTH_CONFIG_KEYS = keyof PYTH_CONFIG_TYPE;
 
-const fetchGaiRevenue = async (fromBlock: number, toBlock: number, balances: sdk.Balances) => {
-  const logs = await sdk.getEventLogs({
+const fetchGaiRevenue = async (getLogs: any, balances: sdk.Balances) => {
+  const logs = await getLogs({
     targets: BORROW_CONTRACT_ADDRESS,
-    toBlock: toBlock,
-    fromBlock: fromBlock,
-    chain: CHAIN.MANTA as Chain,
     eventAbi: "event GAIBorrowingFeePaid(address indexed _borrower, uint256 _GAIFee)",
-    onlyArgs: true,
   });
 
   logs.forEach(log => balances.add('0xcd91716ef98798A85E79048B78287B13ae6b99b2', log._GAIFee))
 };
 
-const fetchCollateralRedemptionRevenue = async (fromBlock: number, toBlock: number, balances: sdk.Balances) => {
+const fetchCollateralRedemptionRevenue = async (getLogs: any, balances: sdk.Balances) => {
   for (const token of Object.keys(PYTH_CONFIG) as PYTH_CONFIG_KEYS[]) {
     const { contractAddress, address, } = PYTH_CONFIG[token];
-    const logs = await sdk.getEventLogs({
+    const logs = await getLogs({
       target: contractAddress,
-      toBlock: toBlock,
-      fromBlock: fromBlock,
-      chain: CHAIN.MANTA as Chain,
-      onlyArgs: true,
       eventAbi: "event Redemption(uint256 _attemptedGAIAmount, uint256 _actualGAIAmount, uint256 _COLSent, uint256 _COLFee)",
     });
 
@@ -69,13 +61,13 @@ const fetchCollateralRedemptionRevenue = async (fromBlock: number, toBlock: numb
 
 const adapter: Adapter = {
   version: 2,
+  pullHourly: true,
   adapter: {
     [CHAIN.MANTA]: {
-      fetch: async ({ getFromBlock, getToBlock }: FetchOptions) => {
+      fetch: async ({ getLogs }: FetchOptions) => {
         const balances = new sdk.Balances({ chain: CHAIN.MANTA as Chain });
-        const [fromBlock, toBlock] = await Promise.all([getFromBlock(), getToBlock()])
-        await fetchGaiRevenue(fromBlock, toBlock, balances);
-        await fetchCollateralRedemptionRevenue(fromBlock, toBlock, balances);
+        await fetchGaiRevenue(getLogs, balances);
+        await fetchCollateralRedemptionRevenue(getLogs, balances);
 
         const totalRevenue = await balances.getUSDString()
         return {
@@ -84,9 +76,15 @@ const adapter: Adapter = {
           dailyHoldersRevenue: totalRevenue,
         };
       },
-      start: 1698768000, // 01 Nov 2023
+      start: '2023-10-31', // 01 Nov 2023
     },
   },
+  methodology: {
+    Fees: "Interest and redemption fees paid by borrowers",
+    Revenue: "Interest and redemption fees paid by borrowers",
+    ProtocolRevenue: "Interest and redemption fees paid by borrowers",
+    HoldersRevenue: "Interest and redemption fees paid by borrowers"
+  }
 };
 
 export default adapter;

@@ -1,109 +1,48 @@
-import * as sdk from "@defillama/sdk";
-import { Chain } from "@defillama/sdk/build/general";
 import { FetchOptions, SimpleAdapter } from "../../adapters/types";
 import { CHAIN } from "../../helpers/chains";
-import { getChainVolume } from "../../helpers/getUniSubgraphVolume";
-import request, { gql } from "graphql-request";
 
+// WooPPV2 pools: 0x5520… is the current WooRouterV2 (0x4c4AF8DBc524681930a27b2F1Af5bcC8062E6fB7) wooPool(), 0xEd9e… the one before it
+const pools = ['0xEd9e3f98bBed560e66B89AaC922E29D4596A9642', '0x5520385bFcf07Ec87C4c53A7d8d65595Dff69FA4'];
+const wooSwapEvent = 'event WooSwap(address indexed fromToken, address indexed toToken, uint256 fromAmount, uint256 toAmount, address from, address indexed to, address rebateTo, uint256 swapVol, uint256 swapFee)';
 
-const endpoints = {
-  [CHAIN.AVAX]: sdk.graph.modifyEndpoint('BL45YVVLVkCRGaAtyTjvuRt1yHnUt4QbZg8bWcZtLvLm'),
-  [CHAIN.BSC]: sdk.graph.modifyEndpoint('CxWDreK8yXVX9qxLTNoyTrcNT2uojrPiseC7mBqRENem'),
-  [CHAIN.FANTOM]: sdk.graph.modifyEndpoint('B1TxafnDavup8z9rwi5TKDwZxCBR24tw8sFeyLSShhiP'),
-  [CHAIN.POLYGON]: sdk.graph.modifyEndpoint('Bn68xGN5mLu9cAVgCNrACxXWf5FR1dDQ6JxvXzimd7eZ'),
-  [CHAIN.ARBITRUM]: sdk.graph.modifyEndpoint('9wYUKdu85CGGwiV8mawEUwMhj4go7dx6ezfSkh9DUrFa'),
-  [CHAIN.OPTIMISM]: sdk.graph.modifyEndpoint('F7nNhkyaR53fs14vhfJmsUAotN1aJiyMbVc677ngFHWU'),
-  [CHAIN.ERA]: "https://api.studio.thegraph.com/query/45576/woofi-zksync/version/latest",
-  [CHAIN.POLYGON_ZKEVM]: "https://api.studio.thegraph.com/query/71937/woofi-polygon-zkevm/version/latest",
-  [CHAIN.LINEA]: "https://api.studio.thegraph.com/query/71937/woofi-linea/version/latest",
-  [CHAIN.BASE]: "https://api.studio.thegraph.com/query/71937/woofi-base/version/latest",
-  [CHAIN.MANTLE]: "https://woofi-subgraph.mer1in.com/subgraphs/name/woonetwork/woofi-mantle",
+const fetch = async (options: FetchOptions) => {
+  const dailyVolume = options.createBalances();
+  const quoteTokens = await options.api.multiCall({ abi: 'address:quoteToken', calls: pools, permitFailure: true });
+  const logsByPool = await options.getLogs({ targets: pools, eventAbi: wooSwapEvent, flatten: false });
+  logsByPool.forEach((logs: any[], i: number) => {
+    logs.forEach((log) => dailyVolume.add(quoteTokens[i], log.swapVol));
+  });
+  return { dailyVolume };
 };
-
-type TStartTime = {
-  [l: string | Chain]: number;
-}
-const startTime: TStartTime = {
-  [CHAIN.AVAX]: 1645228800,
-  [CHAIN.BSC]: 1635206400,
-  [CHAIN.FANTOM]: 1649808000,
-  [CHAIN.POLYGON]: 1656028800,
-  [CHAIN.ARBITRUM]: 1667520000,
-  [CHAIN.OPTIMISM]: 1669161600,
-  [CHAIN.ERA]: 1680652800,
-  [CHAIN.POLYGON_ZKEVM]: 1688515200,
-  [CHAIN.LINEA]: 1691625600,
-  [CHAIN.BASE]: 1692057600,
-  [CHAIN.MANTLE]: 1706659200,
-};
-
-const TOTAL_VOLUME_FACTORY = "globalVariables";
-const TOTAL_VOLUME_FIELD = "totalVolumeUSD";
-
-const DAILY_VOLUME_FACTORY = "dayData";
-const DAILY_VOLUME_FIELD = "volumeUSD";
-
-const graphs = getChainVolume({
-  graphUrls: endpoints,
-  totalVolume: {
-    factory: TOTAL_VOLUME_FACTORY,
-    field: TOTAL_VOLUME_FIELD,
-  },
-  dailyVolume: {
-    factory: DAILY_VOLUME_FACTORY,
-    field: DAILY_VOLUME_FIELD,
-    dateField: 'timestamp'
-  },
-});
-
-const dailyQuery = gql`
-  query getDailyVolume($Id: Int!) {
-    dayData(id: $Id) {
-      volumeUSD
-    },
-    globalVariables {
-      totalVolumeUSD
-    }
-  }
-`
-
-interface FetchResult {
-  dayData: {
-    volumeUSD: string;
-  }
-  globalVariables: Array<{
-    totalVolumeUSD: string;
-  }>
-}
-const fetch = async (_t: any, _c: any,options: FetchOptions) => {
-  try {
-    console.log('fetching volume for', options.startOfDay);
-    const dateId = Math.floor(options.startOfDay / 86400);
-    const response: FetchResult = await request(endpoints[options.chain], dailyQuery, { Id: dateId });
-    if (!response) return {};
-    return {
-      dailyVolume: Number(response?.dayData?.volumeUSD || 0) / 1e18,
-      totalVolume: Number(response?.globalVariables[0]?.totalVolumeUSD || 0) / 1e18,
-    };
-  } catch (error) {
-    console.error(error);
-    return {};
-  }
-}
-
-const volume = Object.keys(endpoints).reduce(
-  (acc, chain) => ({
-    ...acc,
-    [chain]: {
-      fetch: fetch,
-      start: startTime[chain],
-    },
-  }),
-  {}
-);
 
 const adapter: SimpleAdapter = {
-  version: 1,
-  adapter: volume,
+  version: 2,
+  pullHourly: true,
+  fetch,
+  adapter: {
+    [CHAIN.AVAX]: { start: '2022-02-19' },
+    [CHAIN.BSC]: { start: '2021-10-26' },
+    [CHAIN.POLYGON]: { start: '2022-06-24' },
+    [CHAIN.ARBITRUM]: { start: '2022-11-04' },
+    [CHAIN.OPTIMISM]: { start: '2022-11-23' },
+    [CHAIN.BASE]: { start: '2023-08-15' },
+    [CHAIN.HYPERLIQUID]: { start: '2025-07-01' },
+    [CHAIN.MONAD]: { start: '2025-11-27' },
+    [CHAIN.ROBINHOOD]: { start: '2026-08-17' },
+    [CHAIN.XLAYER]: { start: '2026-11-19' },
+    // Discontinued chains commented out in place to preserve history:
+    // [CHAIN.SOLANA]: { start: '2025-02-26' }, // no volume on api.woofi.com/stat since 2026-04-20, and that daily api can't run in this hourly adapter
+    // [CHAIN.FANTOM]: { start: '2022-03-24' }, // Discontinued support
+    // [CHAIN.ERA]: { start: '2023-04-27' }, // Discontinued support
+    // [CHAIN.POLYGON_ZKEVM]: { start: '2023-06-28' }, // Discontinued support
+    // [CHAIN.LINEA]: { start: '2023-08-23' }, // Discontinued support
+    // [CHAIN.MANTLE]: { start: '2023-10-05' }, // Discontinued support
+    // [CHAIN.SONIC]: { start: '2024-12-25' }, // Discontinued support
+    // [CHAIN.BERACHAIN]: { start: '2025-02-06' }, // Discontinued support
+  },
+  methodology: {
+    Volume: 'Sum of swapVol from WooSwap events on the WOOFi WooPPV2 pools, valued in each pool\'s quote stablecoin.',
+  },
 };
+
 export default adapter;

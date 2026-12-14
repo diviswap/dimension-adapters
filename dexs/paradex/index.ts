@@ -1,41 +1,38 @@
-import fetchURL from "../../utils/fetchURL"
-import { FetchResultVolume, SimpleAdapter } from "../../adapters/types";
+import { FetchOptions, FetchResultVolume, SimpleAdapter } from "../../adapters/types";
 import { CHAIN } from "../../helpers/chains";
+import { PARADEX_DAILY_VOLUME_CARD, PARADEX_TRADES_FROM, getParadexDailyCardValue, getParadexMarkets, getParadexTrades, isParadexDailyCardSlot } from "../../helpers/paradex";
 
-const historicalVolumeEndpoint = (market: string, start: number, end: number) => `https://api.prod.paradex.trade/v1/markets/summary?market=${market}&start=${start}&end=${end}`
-const marketsEndpoint = "https://api.prod.paradex.trade/v1/markets"
+// This listing is perps volume only; spot and options are separate listings.
+// Summing every perp trade matches the dashboard PERP_VOLUME to the cent on 2026-10-10 and 10-30.
+const PERP_VOLUME_INDEX = 1
 
-interface IVolumeall {
-  volume_24h: string;
-  total_volume: string;
+const fetch = async (options: FetchOptions): Promise<FetchResultVolume> => {
+  if (options.startTimestamp >= PARADEX_TRADES_FROM) {
+    const markets = await getParadexMarkets('PERP')
+    let dailyVolume = 0
+    for (const { symbol } of markets) {
+      const trades = await getParadexTrades(options, `market=${symbol}`)
+      for (const trade of trades) dailyVolume += Number(trade.price) * Number(trade.size)
+    }
+    return { dailyVolume }
+  }
+
+  if (!isParadexDailyCardSlot(options)) return { dailyVolume: 0 }
+  return { dailyVolume: await getParadexDailyCardValue(PARADEX_DAILY_VOLUME_CARD, options, PERP_VOLUME_INDEX) }
 }
 
-
-const fetch = async (timestamp: number): Promise<FetchResultVolume> => {
-  const end = timestamp
-  //need to calculate start time of timestamp - 24h
-  const start = end - (60 * 60 * 24)
-  const markets: string[] = ((await fetchURL(marketsEndpoint)).results).map((m: any) => m.symbol);
-  const historical: IVolumeall[] = (await Promise.all(markets.map((market: string) => fetchURL(historicalVolumeEndpoint(market, start*1000, end*1000))))).map((e: any) => e.results.slice(-1)).flat()
-
-  const dailyVol = historical.reduce((a: number, b: IVolumeall) => a+Number(b.volume_24h), 0)
-
-  const totalVol = historical.reduce((a: number, b: IVolumeall) => a+Number(b.total_volume), 0)
-
-    return { 
-        timestamp, 
-        dailyVolume: dailyVol? `${dailyVol}`: undefined, 
-        totalVolume: totalVol? `${totalVol}`: undefined
-    };
-};
-
 const adapter: SimpleAdapter = {
+  version: 2,
+  pullHourly: true,
   adapter: {
-    [CHAIN.ETHEREUM]: {
+    [CHAIN.PARADEX]: {
       fetch,
-      start: 1693526400,
+      start: '2023-09-01',
     },
   },
-};
+  methodology: {
+    Volume: 'Perpetual futures trading volume on Paradex, counted once on the taker side. From 2026-10-31 it sums trades from the public Paradex trades API; earlier days come from the daily PERP_VOLUME of the Paradex stats dashboard.',
+  },
+}
 
-export default adapter; 
+export default adapter
